@@ -5,7 +5,7 @@ Bearer SANDBAR_TOKEN/KDE_CONTROL_TOKEN required for control endpoints (except /h
 """
 import base64, hashlib, hmac, json, mimetypes, os, re, signal, subprocess, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from pathlib import Path as _Path
 
 DISPLAY = os.environ.get("DISPLAY", ":1")
@@ -84,9 +84,44 @@ def screen_hash():
     except Exception:
         return None
 
-def capture_png_bytes():
+def _clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+def _draw_markers(path, marks):
+    if not marks:
+        return
+    vf = []
+    for m in marks:
+        x = int(m.get("x", 0)); y = int(m.get("y", 0))
+        style = str(m.get("style", "click"))
+        color = "red" if style == "click" else "yellow" if style == "drag" else "lime"
+        r = 18 if style == "click" else 14
+        vf.append(f"drawbox=x={_clamp(x-r,0,100000)}:y={_clamp(y-r,0,100000)}:w={r*2}:h={r*2}:color={color}@0.9:t=3")
+        vf.append(f"drawbox=x={_clamp(x-r-6,0,100000)}:y={_clamp(y-1,0,100000)}:w={r*2+12}:h=3:color={color}@0.9:t=fill")
+        vf.append(f"drawbox=x={_clamp(x-1,0,100000)}:y={_clamp(y-r-6,0,100000)}:w=3:h={r*2+12}:color={color}@0.9:t=fill")
+    out = path + ".marked.png"
+    cmd = ["ffmpeg","-y","-loglevel","error","-i",path,"-vf",",".join(vf),"-frames:v","1",out]
+    try:
+        p2 = subprocess.run(cmd, env=env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+        if p2.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+            os.replace(out, path)
+        elif os.path.exists(out):
+            os.remove(out)
+    except Exception:
+        try:
+            if os.path.exists(out): os.remove(out)
+        except Exception:
+            pass
+
+def capture_png_bytes(pointer=False, marks=None):
     with SHOT_LOCK:
-        gui(["scrot", "-o", SHOT], timeout=30)
+        cmd = ["scrot", "-o"]
+        if pointer:
+            cmd.append("-p")
+        cmd.append(SHOT)
+        gui(cmd, timeout=30)
+        if marks:
+            _draw_markers(SHOT, marks)
         with open(SHOT, "rb") as f:
             return f.read()
 
@@ -148,12 +183,12 @@ class WorkflowRecorder:
             self.active["seq"]=event["seq"]
             p=os.path.join(self._dir(self.active["id"]), "events.jsonl")
             with open(p,"a",encoding="utf-8") as f: f.write(json.dumps(event,ensure_ascii=False,separators=(",",":"))+"\n")
-    def _shot(self, label):
+    def _shot(self, label, pointer=False, marks=None):
         with REC_LOCK:
             if not self.active: return None
             run_id=self.active["id"]; seq=self.active["seq"]+1
         try:
-            img=capture_png_bytes()
+            img=capture_png_bytes(pointer=pointer, marks=marks)
             shots=os.path.join(self._dir(run_id),"shots"); os.makedirs(shots, exist_ok=True)
             name=f"{seq:04d}-{label}-{int(time.time()*1000)}.png"
             with open(os.path.join(shots,name),"wb") as f: f.write(img)
@@ -233,9 +268,21 @@ class WorkflowRecorder:
             active=bool(self.active)
         if not active: return
         try:
-            shot=self._shot("after")
+            marks = []
+            if path == "/click" and isinstance(body, dict) and "x" in body and "y" in body:
+                try: marks.append({"x":int(body["x"]), "y":int(body["y"]), "style":"click"})
+                except Exception: pass
+            elif path == "/move" and isinstance(body, dict) and "x" in body and "y" in body:
+                try: marks.append({"x":int(body["x"]), "y":int(body["y"]), "style":"move"})
+                except Exception: pass
+            elif path == "/drag" and isinstance(body, dict):
+                try:
+                    marks.append({"x":int(body["from_x"]), "y":int(body["from_y"]), "style":"drag"})
+                    marks.append({"x":int(body["to_x"]), "y":int(body["to_y"]), "style":"click"})
+                except Exception: pass
+            shot=self._shot("after", pointer=True, marks=marks)
             state=observe_state()
-            self._append({"ts":now_iso(),"type":"action","path":path,"ok":ok,"duration_ms":duration_ms,"request":sanitize(body),"response":sanitize(result),"error":err,"screenshot":shot,"mouse":state.get("mouse"),"active_window":state.get("active_window"),"resolution":state.get("resolution")})
+            self._append({"ts":now_iso(),"type":"action","path":path,"ok":ok,"duration_ms":duration_ms,"request":sanitize(body),"response":sanitize(result),"error":err,"screenshot":shot,"mouse":state.get("mouse"),"active_window":state.get("active_window"),"resolution":state.get("resolution"),"marks":marks})
         except Exception: pass
     def record_step(self, body):
         with REC_LOCK:
@@ -317,8 +364,19 @@ class Handler(BaseHTTPRequestHandler):
                 geo = gui(["xdotool", "getdisplaygeometry"]).stdout.strip().split()
                 self.send_json(200, {"display": DISPLAY, "resolution": {"width": int(geo[0]), "height": int(geo[1])}, "capabilities": CAPS})
             elif p == "/screenshot":
-                img = capture_png_bytes()
-                self.send_json(200, {"image": base64.b64encode(img).decode(), "format": "png"})
+                q = parse_qs(urlparse(self.path).query)
+                pointer = q.get("pointer", ["0"])[0] in ("1","true","yes")
+                marks = []
+                if "mark_x" in q and "mark_y" in q:
+                    try:
+                        mx = int(float(q.get("mark_x",["0"])[0]))
+                        my = int(float(q.get("mark_y",["0"])[0]))
+                        ms = q.get("mark_style",["click"])[0]
+                        marks.append({"x":mx,"y":my,"style":ms})
+                    except Exception:
+                        pass
+                img = capture_png_bytes(pointer=pointer, marks=marks)
+                self.send_json(200, {"image": base64.b64encode(img).decode(), "format": "png", "pointer": pointer, "marks": marks})
             elif p == "/mouse":
                 out = gui(["xdotool", "getmouselocation", "--shell"]).stdout
                 vals = {}
@@ -433,16 +491,32 @@ class Handler(BaseHTTPRequestHandler):
                 if button not in buttons: raise APIError(400,'button invalid')
                 gui(["xdotool","mousemove",str(x),str(y)])
                 gui(["xdotool","click","--repeat","2" if button=="double" else "1",buttons[button]])
-                return {"status":"ok"}
+                resp = {"status":"ok","x":x,"y":y,"button":button}
+                if body.get("screenshot"):
+                    marks=[{"x":x,"y":y,"style":"click"}]
+                    img=capture_png_bytes(pointer=True, marks=marks)
+                    resp["screenshot"]={"image":base64.b64encode(img).decode(),"format":"png","pointer":True,"marks":marks}
+                return resp
             elif p == "/move":
                 x,y = req_int(body,"x"), req_int(body,"y")
                 gui(["xdotool","mousemove",str(x),str(y)])
-                return {"status":"ok"}
+                resp = {"status":"ok","x":x,"y":y}
+                if body.get("screenshot"):
+                    marks=[{"x":x,"y":y,"style":"move"}]
+                    img=capture_png_bytes(pointer=True, marks=marks)
+                    resp["screenshot"]={"image":base64.b64encode(img).decode(),"format":"png","pointer":True,"marks":marks}
+                return resp
             elif p == "/drag":
                 fx,fy,tx,ty = req_int(body,"from_x"), req_int(body,"from_y"), req_int(body,"to_x"), req_int(body,"to_y")
-                b = {"left":"1","middle":"2","right":"3"}.get(body.get("button","left"),"1")
+                bname = body.get("button","left")
+                b = {"left":"1","middle":"2","right":"3"}.get(bname,"1")
                 gui(["xdotool","mousemove",str(fx),str(fy),"mousedown",b,"mousemove",str(tx),str(ty),"mouseup",b])
-                return {"status":"ok"}
+                resp = {"status":"ok","from_x":fx,"from_y":fy,"to_x":tx,"to_y":ty,"button":bname}
+                if body.get("screenshot"):
+                    marks=[{"x":fx,"y":fy,"style":"drag"},{"x":tx,"y":ty,"style":"click"}]
+                    img=capture_png_bytes(pointer=True, marks=marks)
+                    resp["screenshot"]={"image":base64.b64encode(img).decode(),"format":"png","pointer":True,"marks":marks}
+                return resp
             elif p == "/type":
                 text = req_str(body,"text")
                 gui(["xdotool","type","--delay","12","--",text])
@@ -527,4 +601,5 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     port = int(os.environ.get("CONTROL_PORT","8080"))
     ThreadingHTTPServer(("0.0.0.0",port), Handler).serve_forever()
+
 

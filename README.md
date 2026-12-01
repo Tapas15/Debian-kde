@@ -29,17 +29,12 @@ $h = @{ Authorization = "Bearer change-me" }
 Invoke-RestMethod -Uri http://localhost:8080/health
 Invoke-RestMethod -Uri http://localhost:8080/info -Headers $h
 
-# Start deterministic workflow recording (visual steps + optional video)
-$h = @{ Authorization = "Bearer change-me"; "Content-Type" = "application/json" }
-Invoke-RestMethod -Method Post -Uri http://localhost:8080/workflow/start -Headers $h -Body '{"name":"my-flow","video":true}'
+# Screenshot with mouse pointer + click target marker
+Invoke-RestMethod -Uri "http://localhost:8080/screenshot?pointer=1&mark_x=500&mark_y=300&mark_style=click" -Headers $h
 
-# Run actions (each action is recorded with screenshot/state)
-Invoke-RestMethod -Method Post -Uri http://localhost:8080/launch -Headers $h -Body '{"command":"chromium --no-sandbox https://www.google.com/search?q=lion"}'
-Invoke-RestMethod -Method Post -Uri http://localhost:8080/wait_for -Headers $h -Body '{"condition":{"window_name_contains":"Chromium"},"timeout_ms":20000,"poll_ms":500}'
-
-# Stop recording and inspect artifacts
-Invoke-RestMethod -Method Post -Uri http://localhost:8080/workflow/stop -Headers $h -Body '{}'
-Invoke-RestMethod -Uri http://localhost:8080/workflows -Headers @{ Authorization = "Bearer change-me" }
+# Click and return a marked screenshot in the same response
+$hJson = @{ Authorization = "Bearer change-me"; "Content-Type" = "application/json" }
+Invoke-RestMethod -Method Post -Uri http://localhost:8080/click -Headers $hJson -Body '{"x":500,"y":300,"button":"left","screenshot":true}'
 ```
 
 Workflow artifacts are stored in `/config/workflows/<run_id>/` inside the mounted `debian-kde-config` volume (`run.json`, `events.jsonl`, `shots/`, optional `flow.mp4`).

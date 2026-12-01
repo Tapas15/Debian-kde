@@ -23,7 +23,7 @@ These are the capabilities returned by `GET /info`. They represent what the KDE 
 
 | Capability | Endpoint(s) | Method | What it does |
 |---|---|---|---|
-| `screenshot` | `/screenshot` | GET | Captures the desktop as a PNG and returns it as base64 JSON. |
+| `screenshot` | `/screenshot` | GET | Captures desktop PNG as base64; supports `pointer=1` and click-target markers via `mark_x,mark_y,mark_style`. |
 | `click` | `/click` | POST | Moves mouse to `x,y` and clicks (`left/right/middle/double`). |
 | `type` | `/type` | POST | Types text into the focused desktop element via `xdotool type`. |
 | `key` | `/key` | POST | Sends a key/chord via `xdotool key` (regex `^[A-Za-z0-9_+\-]+$`). |
@@ -49,7 +49,7 @@ These are the capabilities returned by `GET /info`. They represent what the KDE 
 | `/health` | GET | No | Liveness check, returns `{"status":"ok"}`. |
 | `/info` | GET | Yes | Display, resolution, capability list. |
 | `/observe` | GET | Yes | Snapshot: display, resolution, mouse, active window. |
-| `/screenshot` | GET | Yes | Base64 PNG screenshot. |
+| `/screenshot` | GET | Yes | Base64 PNG screenshot. Supports `?pointer=1` and optional `mark_x,mark_y,mark_style=click|move|drag`. |
 | `/mouse` | GET | Yes | Current mouse coordinates. |
 | `/windows` | GET | Yes | Visible windows. |
 | `/window/active` | GET | Yes | Active window details. |
