@@ -6,7 +6,8 @@ This document describes the control interface for the `debian-kde` container.
 
 - **KDE control capabilities** (reported by `GET /info`): **18**
 - **KDE HTTP API endpoints implemented**: **27** (1 health + 10 GET + 16 POST)
-- **Kilo agent tools available in this chat environment**: **28** (separate from KDE capabilities)
+- **BrowserOS Neo MCP tools available in KDE container**: **25** (separate MCP server, when Neo is running)
+- **Kilo agent tools available in this chat environment**: **28** (separate from KDE/Neo capabilities)
 
 ## Access
 
@@ -21,26 +22,46 @@ This document describes the control interface for the `debian-kde` container.
 
 These are the capabilities returned by `GET /info`. They represent what the KDE desktop control API can do.
 
-| Capability | Endpoint(s) | Method | What it does |
-|---|---|---|---|
-| `screenshot` | `/screenshot` | GET | Captures desktop PNG as base64; supports `pointer=1` and click-target markers via `mark_x,mark_y,mark_style`. |
-| `click` | `/click` | POST | Moves mouse to `x,y` and clicks (`left/right/middle/double`). |
-| `type` | `/type` | POST | Types text into the focused desktop element via `xdotool type`. |
-| `key` | `/key` | POST | Sends a key/chord via `xdotool key` (regex `^[A-Za-z0-9_+\-]+$`). |
-| `scroll` | `/scroll` | POST | Moves to `x,y` and scrolls `up/down/left/right` by `amount`. |
-| `bash` | `/bash` | POST | Runs a shell command in the container with timeout; returns stdout/stderr/exit code. |
-| `mouse` | `/mouse` | GET | Returns current mouse X/Y coordinates. |
-| `move` | `/move` | POST | Moves mouse pointer to `x,y`. |
-| `drag` | `/drag` | POST | Drags from `from_x,from_y` to `to_x,to_y` with selected button. |
-| `windows` | `/windows` | GET | Lists visible windows with id, name, and pid. |
-| `active_window` | `/window/active` | GET | Returns active window id, name, pid, and geometry. |
-| `focus_window` | `/window/focus` | POST | Focuses a window by `id` or `name`. |
-| `launch` | `/launch` | POST | Launches a command in background (`nohup bash -lc ...`). |
-| `clipboard` | `/clipboard` | GET/POST | Reads clipboard text or sets clipboard text. |
-| `wait` | `/wait` | POST | Sleeps for `seconds` (clamped to 0..30). |
-| `wait_for` | `/wait_for` | POST | Polls deterministic conditions (active window name/id, screen hash change) until matched or timeout. |
-| `observe` | `/observe` | GET | Returns deterministic snapshot: display, resolution, mouse, active window. |
-| `workflow` | `/workflow/*`, `/workflows*` | GET/POST | Records deterministic visual workflows: action log, step screenshots, optional ffmpeg video, and artifacts. |
+| # | Capability | Endpoint(s) | Method | What it does |
+|---:|---|---|---|---|
+| 1 | `screenshot` | `/screenshot` | GET | Captures desktop PNG as base64; supports `pointer=1` and click-target markers via `mark_x,mark_y,mark_style`. |
+| 2 | `click` | `/click` | POST | Moves mouse to `x,y` and clicks (`left/right/middle/double`). |
+| 3 | `type` | `/type` | POST | Types text into the focused desktop element via `xdotool type`. |
+| 4 | `key` | `/key` | POST | Sends a key/chord via `xdotool key` (regex `^[A-Za-z0-9_+\-]+$`). |
+| 5 | `scroll` | `/scroll` | POST | Moves to `x,y` and scrolls `up/down/left/right` by `amount`. |
+| 6 | `bash` | `/bash` | POST | Runs a shell command in the container with timeout; returns stdout/stderr/exit code. |
+| 7 | `mouse` | `/mouse` | GET | Returns current mouse X/Y coordinates. |
+| 8 | `move` | `/move` | POST | Moves mouse pointer to `x,y`. |
+| 9 | `drag` | `/drag` | POST | Drags from `from_x,from_y` to `to_x,to_y` with selected button. |
+| 10 | `windows` | `/windows` | GET | Lists visible windows with id, name, and pid. |
+| 11 | `active_window` | `/window/active` | GET | Returns active window id, name, pid, and geometry. |
+| 12 | `focus_window` | `/window/focus` | POST | Focuses a window by `id` or `name`. |
+| 13 | `launch` | `/launch` | POST | Launches a command in background (`nohup bash -lc ...`). |
+| 14 | `clipboard` | `/clipboard` | GET/POST | Reads clipboard text or sets clipboard text. |
+| 15 | `wait` | `/wait` | POST | Sleeps for `seconds` (clamped to 0..30). |
+| 16 | `wait_for` | `/wait_for` | POST | Polls deterministic conditions (active window name/id, screen hash change) until matched or timeout. |
+| 17 | `observe` | `/observe` | GET | Returns deterministic snapshot: display, resolution, mouse, active window. |
+| 18 | `workflow` | `/workflow/*`, `/workflows*` | GET/POST | Records deterministic visual workflows: action log, step screenshots, optional ffmpeg video, and artifacts. |
+
+## Workflow Capability Details (7 endpoints)
+
+The `workflow` capability provides BrowserOS-like deterministic visual flow recording.
+
+| # | Endpoint | Method | Purpose |
+|---:|---|---|---|
+| 1 | `/workflow/start` | POST | Start recording. Body: `{"name":"...","video":true,"fps":10}`. Creates `/config/workflows/<id>/` with `run.json`, `events.jsonl`, `shots/`, optional `flow.mp4`. |
+| 2 | `/workflow/step` | POST | Add manual checkpoint. Body: `{"label":"...","note":"..."}`. Captures screenshot/state. |
+| 3 | `/workflow/stop` | POST | Stop/finalize recording. Finalizes ffmpeg video, writes run metadata. |
+| 4 | `/workflow/status` | GET | Current recording status (active/id/seq/video state). |
+| 5 | `/workflows` | GET | List recorded workflow runs. |
+| 6 | `/workflows/<id>` | GET | Get run metadata and recorded events. |
+| 7 | `/workflows/<id>/artifact/<path>` | GET | Download artifact (`run.json`, `events.jsonl`, `shots/*`, `flow.mp4`, `ffmpeg.log`). |
+
+**What workflow records**
+- **Action events**: timestamp, endpoint, ok/error, duration, sanitized request/response, mouse, active window, resolution, click/move/drag marks.
+- **Visual snapshots**: after-action screenshots with pointer/click-target markers in `shots/`.
+- **Optional continuous video**: ffmpeg x11grab `flow.mp4` for full-session visual replay.
+- **Deterministic sync**: use `wait_for` (window name/id, screen hash change) instead of fixed sleeps.
 
 ## KDE HTTP API Endpoints (27)
 
@@ -91,6 +112,44 @@ Invoke-RestMethod -Method Post -Uri http://localhost:8080/click -Headers $h -Bod
 # Bash
 Invoke-RestMethod -Method Post -Uri http://localhost:8080/bash -Headers $h -Body '{"command":"echo ok","timeout":10}'
 ```
+
+## BrowserOS Neo MCP Tools (25)
+
+BrowserOS Neo (installed in the KDE container as `browserclaw`) exposes its own MCP server when Neo is running. I verified by connecting to `http://127.0.0.1:9010/mcp`, initializing a session, and calling `tools/list`.
+
+- **MCP endpoint**: `http://127.0.0.1:9010/mcp` (Neo runtime/config in `/config/.browserclaw/runtime.json`)
+- **Server info observed**: `browseros-neo` v0.0.93, protocol `2025-11-25`
+- **Ports observed when Neo running**: 9010, 9011, 9110, 9210
+
+| # | Tool | What it does |
+|---:|---|---|
+| 1 | `tabs` | List/open/close/select tabs and manage tab work context. |
+| 2 | `tab_groups` | Manage tab groups for task/session organization. |
+| 3 | `history` | Query browser history. |
+| 4 | `credentials` | Access/use stored credentials where allowed by Neo/browser policy. |
+| 5 | `payment_cards` | Access/use stored payment cards where allowed by Neo/browser policy. |
+| 6 | `navigate` | Navigate a tab to a URL and wait for settled page state. |
+| 7 | `snapshot` | Capture accessibility-tree snapshot with element refs for actions. |
+| 8 | `diff` | Show page/snapshot changes since last snapshot/diff. |
+| 9 | `act` | Perform UI actions by ref (click/type/fill/etc.), with settled diff readback. |
+| 10 | `download` | Download files/linked resources through the browser. |
+| 11 | `upload` | Upload local files into page inputs. |
+| 12 | `read` | Extract page content as markdown/text/links. |
+| 13 | `read_output` | Read large/previous tool output artifacts. |
+| 14 | `grep` | Search page/snapshot content without full dump. |
+| 15 | `screenshot` | Capture visual screenshot of page/tab. |
+| 16 | `pdf` | Save page as PDF. |
+| 17 | `wait` | Wait for text/selector/condition. |
+| 18 | `windows` | List/manage browser windows. |
+| 19 | `evaluate_in_page` | Run script in page context when explicitly needed (page can observe it). |
+| 20 | `run` | Run async JS against Neo `browser` SDK; preferred for multi-step compose/observe/act flows. |
+| 21 | `name_session` | Name/label the agent session for cockpit/tab grouping. |
+| 22 | `save_skill` | Save a reusable Neo skill/helper flow. |
+| 23 | `mark_skill_run` | Mark skill run outcome/usage. |
+| 24 | `request_human_help` | Request human assistance when blocked. |
+| 25 | `await_human_help` | Wait for human assistance response. |
+
+> These are Neo browser MCP tools, not KDE control API capabilities and not Kilo chat tools. Use them through Neo's MCP endpoint when BrowserOS Neo is running.
 
 ---
 

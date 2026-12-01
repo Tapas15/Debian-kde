@@ -6,6 +6,7 @@ Run a Debian KDE desktop in Docker, accessible in the browser via Selkies/webtop
 
 - Docker Desktop / Docker Engine
 - Ports `3000`, `3001`, and `8080` available
+- Optional: ports `9010/9011/9110/9210` if you want to expose BrowserOS Neo MCP from host
 
 ## Build
 
@@ -18,6 +19,8 @@ docker build -f debian-kde.Dockerfile -t debian-kde .
 ```powershell
 docker run -d --name debian-kde -p 3000:3000 -p 3001:3001 -p 8080:8080 -e PUID=1000 -e PGID=1000 -e TZ=Asia/Dubai -e KDE_CONTROL_TOKEN=change-me -v debian-kde-config:/config --shm-size=2gb debian-kde
 ```
+
+BrowserOS Neo is installed in the image and auto-started by an s6 service (`BROWSEROS_NEO_AUTOSTART=1` default). Set `-e BROWSEROS_NEO_AUTOSTART=0` to disable. Its MCP server starts with Neo (observed ports 9010/9011/9110/9210 inside container).
 
 ## Activate Control + Workflow Recording
 
@@ -52,7 +55,14 @@ docker stop debian-kde
 docker rm debian-kde
 ```
 
-## More
+## Agent Tool Memory
 
-- Project details, env vars, API, layout: [Roadmap.md](Roadmap.md)
-- Control API tools/capabilities: [Docs/Tool.md](Docs/Tool.md)
+The image ships `Docs/Tool.md` and installs it at container startup to `/config/agent-memory/Tool.md` (persistent volume). Agents/models should read this file before acting:
+
+```bash
+tool-memory
+# or
+cat /config/agent-memory/Tool.md
+```
+
+Because `/config` is mounted as a volume, the memory file persists across container remove/recreate when the same volume is reused.
