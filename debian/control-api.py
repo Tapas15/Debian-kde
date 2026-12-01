@@ -3,17 +3,20 @@
 
 Bearer SANDBAR_TOKEN/KDE_CONTROL_TOKEN required for control endpoints (except /health).
 """
-import base64, hmac, json, os, re, subprocess, threading, time
+import base64, hashlib, hmac, json, mimetypes, os, re, signal, subprocess, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
+from pathlib import Path as _Path
 
 DISPLAY = os.environ.get("DISPLAY", ":1")
 MAX_BODY = 1024 * 1024
 MAX_OUTPUT = 100 * 1024
-KEY_RE = re.compile(r"^[A-Za-z0-9_+]+$")
+KEY_RE = re.compile(r"^[A-Za-z0-9_+\-]+$")
 SHOT = "/tmp/.kde-shot.png"
 SHOT_LOCK = threading.Lock()
-CAPS = ["screenshot","click","type","key","scroll","bash","mouse","move","drag","windows","active_window","focus_window","launch","clipboard","wait"]
+WORKFLOWS_DIR = os.environ.get("KDE_WORKFLOWS_DIR", "/config/workflows")
+REC_LOCK = threading.Lock()
+CAPS = ["screenshot","click","type","key","scroll","bash","mouse","move","drag","windows","active_window","focus_window","launch","clipboard","wait","wait_for","observe","workflow"]
 
 
 class APIError(Exception):
@@ -69,6 +72,183 @@ def req_str(body, name):
         raise APIError(400, f'"{name}" must be a string.')
     return v
 
+
+
+def now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+def screen_hash():
+    try:
+        img = capture_png_bytes()
+        return hashlib.sha1(img).hexdigest()
+    except Exception:
+        return None
+
+def capture_png_bytes():
+    with SHOT_LOCK:
+        gui(["scrot", "-o", SHOT], timeout=30)
+        with open(SHOT, "rb") as f:
+            return f.read()
+
+def observe_state():
+    geo = gui(["xdotool","getdisplaygeometry"]).stdout.strip().split()
+    mouse_out = gui(["xdotool","getmouselocation","--shell"]).stdout
+    mv = {}
+    for line in mouse_out.splitlines():
+        if "=" in line:
+            k,v = line.split("=",1)
+            if k in ("X","Y"): mv[k.lower()] = int(v)
+    try:
+        wid = gui(["xdotool","getactivewindow"]).stdout.strip()
+        name = gui(["xdotool","getwindowname",wid]).stdout.rstrip("\n")
+        pid = gui(["xdotool","getwindowpid",wid]).stdout.strip()
+        active = {"id":wid,"name":name,"pid":int(pid)}
+    except Exception:
+        active = None
+    return {"display":DISPLAY,"resolution":{"width":int(geo[0]),"height":int(geo[1])},"mouse":{"x":mv.get("x",0),"y":mv.get("y",0)},"active_window":active}
+
+def sanitize(obj, depth=0):
+    if depth>6: return "[depth]"
+    if isinstance(obj, dict):
+        out={}
+        for k,v in obj.items():
+            lk=str(k).lower()
+            if any(s in lk for s in ("token","password","secret","authorization","cookie")):
+                out[k]="[redacted]"
+            else:
+                out[k]=sanitize(v, depth+1)
+        return out
+    if isinstance(obj, list): return [sanitize(v, depth+1) for v in obj[:50]]
+    if isinstance(obj, str): return obj if len(obj)<=2000 else obj[:2000]+"...[truncated]"
+    if isinstance(obj,(int,float,bool)) or obj is None: return obj
+    return str(obj)
+
+class WorkflowRecorder:
+    def __init__(self):
+        self.active=None
+        self.proc=None
+    def status(self):
+        with REC_LOCK:
+            if not self.active: return {"recording": False}
+            r=dict(self.active)
+            r["recording"]=True
+            r["video_alive"]=bool(self.proc and self.proc.poll() is None)
+            r.pop("dir",None); r.pop("logf",None)
+            return r
+    def _dir(self, run_id): return os.path.join(WORKFLOWS_DIR, run_id)
+    def _write_json(self, path, obj):
+        tmp=path+".tmp"
+        with open(tmp,"w",encoding="utf-8") as f: json.dump(obj,f,ensure_ascii=False,separators=(",",":"))
+        os.replace(tmp,path)
+    def _append(self, event):
+        with REC_LOCK:
+            if not self.active: return
+            event["run_id"]=self.active["id"]
+            event["seq"]=self.active["seq"]+1
+            self.active["seq"]=event["seq"]
+            p=os.path.join(self._dir(self.active["id"]), "events.jsonl")
+            with open(p,"a",encoding="utf-8") as f: f.write(json.dumps(event,ensure_ascii=False,separators=(",",":"))+"\n")
+    def _shot(self, label):
+        with REC_LOCK:
+            if not self.active: return None
+            run_id=self.active["id"]; seq=self.active["seq"]+1
+        try:
+            img=capture_png_bytes()
+            shots=os.path.join(self._dir(run_id),"shots"); os.makedirs(shots, exist_ok=True)
+            name=f"{seq:04d}-{label}-{int(time.time()*1000)}.png"
+            with open(os.path.join(shots,name),"wb") as f: f.write(img)
+            return f"shots/{name}"
+        except Exception: return None
+    def start(self, body):
+        with REC_LOCK:
+            if self.active: raise APIError(409, "Workflow recording already active.")
+            run_id=time.strftime("%Y%m%dT%H%M%SZ",time.gmtime())+"-"+uuid.uuid4().hex[:8]
+            run_dir=self._dir(run_id); os.makedirs(os.path.join(run_dir,"shots"), exist_ok=True)
+            name=body.get("name") if isinstance(body.get("name"),str) and body.get("name").strip() else run_id
+            want_video=bool(body.get("video", False))
+            fps=body.get("fps",10)
+            fps = fps if isinstance(fps,int) and 1<=fps<=30 else 10
+            self.active={"id":run_id,"name":name,"started_at":now_iso(),"ended_at":None,"status":"recording","video":want_video,"fps":fps,"seq":0,"dir":run_dir,"video_file":None,"video_error":None}
+            self.proc=None
+            self._write_json(os.path.join(run_dir,"run.json"), {k:v for k,v in self.active.items() if k!="dir"})
+        vinfo={"enabled":False}
+        if want_video: vinfo=self._start_video(run_id,fps)
+        with REC_LOCK:
+            if self.active and self.active["id"]==run_id:
+                self.active["video_file"]=vinfo.get("file"); self.active["video_error"]=vinfo.get("error")
+                self._write_json(os.path.join(self._dir(run_id),"run.json"), {k:v for k,v in self.active.items() if k not in ("dir","logf")})
+        self._append({"ts":now_iso(),"type":"workflow_start","name":name,"video":vinfo})
+        return self.status()
+    def _start_video(self, run_id, fps):
+        import shutil
+        ffmpeg=shutil.which("ffmpeg")
+        if not ffmpeg: return {"enabled":False,"error":"ffmpeg not installed"}
+        try:
+            geo=gui(["xdotool","getdisplaygeometry"]).stdout.strip().split()
+            size=f"{geo[0]}x{geo[1]}"
+            out=os.path.join(self._dir(run_id),"flow.mp4")
+            logf=open(os.path.join(self._dir(run_id),"ffmpeg.log"),"ab")
+            cmd=[ffmpeg,"-y","-f","x11grab","-draw_mouse","1","-framerate",str(fps),"-video_size",size,"-i",DISPLAY,"-an","-c:v","libx264","-preset","ultrafast","-crf","23","-pix_fmt","yuv420p","-movflags","+faststart",out]
+            proc=subprocess.Popen(cmd, env=env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=logf)
+            time.sleep(0.5)
+            if proc.poll() is not None:
+                logf.close(); return {"enabled":False,"error":f"ffmpeg exited early ({proc.returncode})"}
+            with REC_LOCK:
+                self.proc=proc
+                if self.active: self.active["logf"]=logf
+            return {"enabled":True,"file":"flow.mp4","pid":proc.pid}
+        except Exception as e: return {"enabled":False,"error":str(e)}
+    def stop(self):
+        with REC_LOCK:
+            if not self.active: return {"recording":False,"status":"idle"}
+            run=dict(self.active); proc=self.proc; logf=self.active.get("logf")
+        video={"enabled":bool(run.get("video_file"))}
+        if proc and proc.poll() is None:
+            try:
+                proc.send_signal(signal.SIGINT); proc.wait(timeout=10)
+            except Exception:
+                try: proc.terminate(); proc.wait(timeout=5)
+                except Exception:
+                    try: proc.kill()
+                    except Exception: pass
+            video["exit_code"]=proc.returncode
+        vpath=os.path.join(self._dir(run["id"]),"flow.mp4")
+        if os.path.exists(vpath): video["file"]="flow.mp4"; video["bytes"]=os.path.getsize(vpath)
+        try:
+            if logf: logf.close()
+        except Exception: pass
+        self._append({"ts":now_iso(),"type":"workflow_stop","video":video})
+        with REC_LOCK:
+            if self.active:
+                self.active["ended_at"]=now_iso(); self.active["status"]="stopped"
+                meta={k:v for k,v in self.active.items() if k not in ("dir","logf")}
+                try: self._write_json(os.path.join(self._dir(self.active["id"]),"run.json"), meta)
+                except Exception: pass
+                out=dict(meta); out["recording"]=False; out["video_result"]=video
+                self.active=None; self.proc=None
+                return out
+        return {"recording":False}
+    def record_action(self, path, body, result, ok, err, duration_ms):
+        with REC_LOCK:
+            active=bool(self.active)
+        if not active: return
+        try:
+            shot=self._shot("after")
+            state=observe_state()
+            self._append({"ts":now_iso(),"type":"action","path":path,"ok":ok,"duration_ms":duration_ms,"request":sanitize(body),"response":sanitize(result),"error":err,"screenshot":shot,"mouse":state.get("mouse"),"active_window":state.get("active_window"),"resolution":state.get("resolution")})
+        except Exception: pass
+    def record_step(self, body):
+        with REC_LOCK:
+            if not self.active: raise APIError(409,"No active workflow recording.")
+        label=body.get("label") if isinstance(body.get("label"),str) else "step"
+        note=body.get("note") if isinstance(body.get("note"),str) else ""
+        shot=self._shot("step")
+        try: state=observe_state()
+        except Exception: state={}
+        self._append({"ts":now_iso(),"type":"step","label":label,"note":note,"screenshot":shot,"mouse":state.get("mouse"),"active_window":state.get("active_window")})
+        return {"status":"ok","label":label,"screenshot":shot}
+
+RECORDER = WorkflowRecorder()
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "KDEControl/1.0"
@@ -137,10 +317,7 @@ class Handler(BaseHTTPRequestHandler):
                 geo = gui(["xdotool", "getdisplaygeometry"]).stdout.strip().split()
                 self.send_json(200, {"display": DISPLAY, "resolution": {"width": int(geo[0]), "height": int(geo[1])}, "capabilities": CAPS})
             elif p == "/screenshot":
-                with SHOT_LOCK:
-                    gui(["scrot", "-o", SHOT], timeout=30)
-                    with open(SHOT, "rb") as f:
-                        img = f.read()
+                img = capture_png_bytes()
                 self.send_json(200, {"image": base64.b64encode(img).decode(), "format": "png"})
             elif p == "/mouse":
                 out = gui(["xdotool", "getmouselocation", "--shell"]).stdout
@@ -180,30 +357,75 @@ class Handler(BaseHTTPRequestHandler):
                 p1 = subprocess.run(["bash","-lc","xclip -selection clipboard -o 2>/dev/null || xsel --clipboard --output 2>/dev/null || true"], env=env(), capture_output=True, text=True)
                 self.send_json(200, {"text": trunc(p1.stdout)})
             elif p == "/observe":
-                geo = gui(["xdotool","getdisplaygeometry"]).stdout.strip().split()
-                mouse_out = gui(["xdotool","getmouselocation","--shell"]).stdout
-                mv = {}
-                for line in mouse_out.splitlines():
-                    if "=" in line:
-                        k,v = line.split("=",1)
-                        if k in ("X","Y"): mv[k.lower()] = int(v)
-                wid = gui(["xdotool","getactivewindow"]).stdout.strip()
-                name = gui(["xdotool","getwindowname",wid]).stdout.rstrip("\n")
-                pid = gui(["xdotool","getwindowpid",wid]).stdout.strip()
-                self.send_json(200, {"display": DISPLAY, "resolution": {"width": int(geo[0]), "height": int(geo[1])},
-                                     "mouse": {"x": mv.get("x",0), "y": mv.get("y",0)},
-                                     "active_window": {"id": wid, "name": name, "pid": int(pid)}})
+                self.send_json(200, observe_state())
+            elif p == "/workflow/status":
+                self.send_json(200, RECORDER.status())
+            elif p == "/workflows":
+                os.makedirs(WORKFLOWS_DIR, exist_ok=True)
+                runs=[]
+                for name in sorted(os.listdir(WORKFLOWS_DIR), reverse=True):
+                    rp=os.path.join(WORKFLOWS_DIR,name,"run.json")
+                    if os.path.isfile(rp):
+                        try:
+                            with open(rp,"r",encoding="utf-8") as f: runs.append(json.load(f))
+                        except Exception: pass
+                self.send_json(200, {"workflows": runs[:100]})
+            elif p.startswith("/workflows/"):
+                parts=[x for x in p.split("/") if x]
+                base=os.path.realpath(WORKFLOWS_DIR)
+                if len(parts)==2:
+                    target=os.path.realpath(os.path.join(WORKFLOWS_DIR,parts[1]))
+                    if not target.startswith(base+os.sep): raise APIError(404,"Not found.")
+                    rp=os.path.join(target,"run.json"); ep=os.path.join(target,"events.jsonl")
+                    if not os.path.isfile(rp): raise APIError(404,"Not found.")
+                    with open(rp,"r",encoding="utf-8") as f: run=json.load(f)
+                    events=[]
+                    if os.path.isfile(ep):
+                        with open(ep,"r",encoding="utf-8") as f:
+                            for line in f:
+                                line=line.strip()
+                                if line:
+                                    try: events.append(json.loads(line))
+                                    except Exception: pass
+                    self.send_json(200, {"run":run,"events":events[-2000:]})
+                elif len(parts)>=4 and parts[2]=="artifact":
+                    target=os.path.realpath(os.path.join(WORKFLOWS_DIR,parts[1],"/".join(parts[3:])))
+                    if not target.startswith(base+os.sep) or not os.path.isfile(target): raise APIError(404,"Not found.")
+                    ctype=mimetypes.guess_type(target)[0] or "application/octet-stream"
+                    with open(target,"rb") as f: data=f.read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control","no-store")
+                    self.end_headers(); self.wfile.write(data); return
+                else:
+                    raise APIError(404,"Not found.")
             else:
                 raise APIError(404, "Not found.")
         except APIError as e:
             self.err(e.status, e.message)
 
-    def do_POST(self):
-        if not self.auth():
-            return
-        try:
-            body = self.body()
-            p = self.path_only()
+    def _wait_for(self, body):
+        timeout_ms=body.get("timeout_ms",10000); poll_ms=body.get("poll_ms",200)
+        if not isinstance(timeout_ms,int) or not (100<=timeout_ms<=60000): raise APIError(400,'"timeout_ms" must be 100..60000.')
+        if not isinstance(poll_ms,int) or not (50<=poll_ms<=5000): raise APIError(400,'"poll_ms" must be 50..5000.')
+        cond=body.get("condition")
+        if not isinstance(cond,dict): raise APIError(400,'"condition" must be an object.')
+        deadline=time.time()+timeout_ms/1000.0; last=None
+        while time.time()<deadline:
+            state=observe_state(); ok=True
+            if "window_name_contains" in cond:
+                wn=((state.get("active_window") or {}).get("name") or "")
+                ok = ok and str(cond["window_name_contains"]).lower() in wn.lower()
+            if "active_window_id" in cond:
+                ok = ok and str((state.get("active_window") or {}).get("id")) == str(cond["active_window_id"])
+            if "screen_hash_changed_from" in cond:
+                ok = ok and screen_hash() != cond["screen_hash_changed_from"]
+            if ok and cond: return {"status":"ok","matched":True,"state":state}
+            last=state; time.sleep(poll_ms/1000.0)
+        return {"status":"timeout","matched":False,"state":last}
+
+    def _handle_post(self, body, p):
             if p == "/click":
                 x,y = req_int(body,"x"), req_int(body,"y")
                 button = body.get("button","left")
@@ -211,25 +433,25 @@ class Handler(BaseHTTPRequestHandler):
                 if button not in buttons: raise APIError(400,'button invalid')
                 gui(["xdotool","mousemove",str(x),str(y)])
                 gui(["xdotool","click","--repeat","2" if button=="double" else "1",buttons[button]])
-                self.send_json(200,{"status":"ok"})
+                return {"status":"ok"}
             elif p == "/move":
                 x,y = req_int(body,"x"), req_int(body,"y")
                 gui(["xdotool","mousemove",str(x),str(y)])
-                self.send_json(200,{"status":"ok"})
+                return {"status":"ok"}
             elif p == "/drag":
                 fx,fy,tx,ty = req_int(body,"from_x"), req_int(body,"from_y"), req_int(body,"to_x"), req_int(body,"to_y")
                 b = {"left":"1","middle":"2","right":"3"}.get(body.get("button","left"),"1")
                 gui(["xdotool","mousemove",str(fx),str(fy),"mousedown",b,"mousemove",str(tx),str(ty),"mouseup",b])
-                self.send_json(200,{"status":"ok"})
+                return {"status":"ok"}
             elif p == "/type":
                 text = req_str(body,"text")
                 gui(["xdotool","type","--delay","12","--",text])
-                self.send_json(200,{"status":"ok"})
+                return {"status":"ok"}
             elif p == "/key":
                 key = req_str(body,"key")
                 if not KEY_RE.fullmatch(key): raise APIError(400,'"key" invalid')
                 gui(["xdotool","key","--",key])
-                self.send_json(200,{"status":"ok"})
+                return {"status":"ok"}
             elif p == "/scroll":
                 x,y = req_int(body,"x"), req_int(body,"y")
                 amount = req_int(body,"amount",1,20)
@@ -238,48 +460,71 @@ class Handler(BaseHTTPRequestHandler):
                 if not btn: raise APIError(400,'direction invalid')
                 gui(["xdotool","mousemove",str(x),str(y)])
                 gui(["xdotool","click","--repeat",str(amount),btn])
-                self.send_json(200,{"status":"ok"})
+                return {"status":"ok"}
             elif p == "/window/focus":
                 wid = body.get("id")
                 name = body.get("name")
                 if wid:
                     gui(["xdotool","windowactivate","--sync",str(wid)])
-                    self.send_json(200,{"status":"ok","id":str(wid)})
+                    return {"status":"ok","id":str(wid)}
                 elif name:
                     out = gui(["xdotool","search","--name","--onlyvisible",str(name)]).stdout.splitlines()[0].strip()
                     gui(["xdotool","windowactivate","--sync",out])
-                    self.send_json(200,{"status":"ok","id":out,"name":name})
+                    return {"status":"ok","id":out,"name":name}
                 else:
                     raise APIError(400,'id or name required')
             elif p == "/launch":
                 cmd = req_str(body,"command")
                 p1 = subprocess.run(["bash","-lc", f"nohup bash -lc {json.dumps(cmd)} >/tmp/kde-launch.log 2>&1 & echo $!"], env=env(), capture_output=True, text=True)
-                self.send_json(200,{"status":"launched","command":cmd,"pid":p1.stdout.strip()})
+                return {"status":"launched","command":cmd,"pid":p1.stdout.strip()}
             elif p == "/clipboard":
                 text = req_str(body,"text")
                 p1 = subprocess.run(["bash","-lc","xclip -selection clipboard"], env=env(), input=text, capture_output=True, text=True)
                 if p1.returncode != 0:
                     subprocess.run(["bash","-lc","xsel --clipboard --input"], env=env(), input=text, capture_output=True, text=True)
-                self.send_json(200,{"status":"ok"})
+                return {"status":"ok"}
             elif p == "/bash":
                 cmd = req_str(body,"command")
                 timeout = req_int(body,"timeout",1,120)
                 try:
                     p2 = subprocess.run(["bash","-lc",cmd], env=env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout, check=False)
-                    self.send_json(200,{"stdout":trunc(p2.stdout),"stderr":trunc(p2.stderr),"exit_code":p2.returncode})
+                    return {"stdout":trunc(p2.stdout),"stderr":trunc(p2.stderr),"exit_code":p2.returncode}
                 except subprocess.TimeoutExpired as e:
-                    self.send_json(200,{"stdout":trunc(e.stdout),"stderr":trunc(e.stderr)+"\nTimed out.","exit_code":124})
+                    return {"stdout":trunc(e.stdout),"stderr":trunc(e.stderr)+"\nTimed out.","exit_code":124}
             elif p == "/wait":
                 s = float(body.get("seconds",1))
                 s = max(0.0, min(s, 30.0))
                 time.sleep(s)
-                self.send_json(200,{"status":"ok","waited":s})
+                return {"status":"ok","waited":s}
+            elif p == "/wait_for":
+                return self._wait_for(body)
+            elif p == "/workflow/start":
+                return RECORDER.start(body)
+            elif p == "/workflow/stop":
+                return RECORDER.stop()
+            elif p == "/workflow/step":
+                return RECORDER.record_step(body)
             else:
                 raise APIError(404,"Not found.")
+
+    def do_POST(self):
+        if not self.auth():
+            return
+        start=time.time(); body={}; p=self.path_only()
+        try:
+            body=self.body()
+            result=self._handle_post(body,p)
+            RECORDER.record_action(p, body, result, True, None, int((time.time()-start)*1000))
+            self.send_json(200, result)
         except APIError as e:
+            RECORDER.record_action(p, body, None, False, e.message, int((time.time()-start)*1000))
             self.err(e.status,e.message)
+        except Exception as e:
+            RECORDER.record_action(p, body, None, False, str(e), int((time.time()-start)*1000))
+            self.err(500, f"Internal error: {e}")
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("CONTROL_PORT","8080"))
     ThreadingHTTPServer(("0.0.0.0",port), Handler).serve_forever()
+

@@ -6,7 +6,7 @@ FROM lscr.io/linuxserver/webtop:debian-kde
 # Desktop control dependencies + common utilities
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        curl git wget nano python3 xdotool scrot \
+        curl git wget nano python3 xdotool scrot ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 # Custom control API (installed at build time; started by s6 at container boot)
